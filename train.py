@@ -70,6 +70,8 @@ min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchi
 backend = 'nccl' # 'nccl', 'gloo', etc.
 # system
 device = 'cuda' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
+# here if cuda is avaiable and bf16 is supported then we go with bfloat16 otherwise it uses flaot16
+#T4 mostly supported fp16 but now it can also support bf16 but in case of nano gpt it slow down speeds so we explicitly give it dtype
 dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float16' # 'float32', 'bfloat16', or 'float16', the latter will auto implement a GradScaler
 compile = True # use PyTorch 2.0 to compile the model to be faster
 # -----------------------------------------------------------------------------
@@ -109,6 +111,9 @@ torch.backends.cudnn.allow_tf32 = True # allow tf32 on cudnn
 device_type = 'cuda' if 'cuda' in device else 'cpu' # for later use in torch.autocast
 # note: float16 data type will automatically use a GradScaler
 ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype]
+#ctx is basically used for selecting the best precison for different operation during training and inference without disturbing model accuracy
+#for matmul it uses fp16 while the operations that need accuracy or range(softmax, layernorm, loss) stays in fp32
+# and it is nullcontext in case of cpu because pytorch can autocast or change to bf16 precision type but it slows down the speed so nano gpt donot bother
 ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
 
 # poor man's data loader
@@ -193,6 +198,7 @@ if block_size < model.config.block_size:
 model.to(device)
 
 # initialize a GradScaler. If enabled=False scaler is a no-op
+#only enable for float16 type becuase in float 16 there is less number of exponent bit than fp32 so while gradient may lead to underflow during backward bf16 we have same number of exponent bit as fp32 and there is no issue od underflow
 scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
 
 # optimizer
@@ -252,6 +258,7 @@ t0 = time.time()
 local_iter_num = 0 # number of iterations in the lifetime of this process
 raw_model = model.module if ddp else model # unwrap DDP container if needed
 running_mfu = -1.0
+torch.cuda.reset_peak_memory_stats()
 while True:
 
     # determine and set the learning rate for this iteration
@@ -302,13 +309,21 @@ while True:
         # immediately async prefetch next batch while model is doing the forward pass on the GPU
         X, Y = get_batch('train')
         # backward pass, with gradient scaling if training in fp16
+        # it is outside of ctx because autocast(selection of precision) only need to wrap up the forward pass
+        # autograd records which dtype each op used. backward() automatically replays those same dtypes
         scaler.scale(loss).backward()
     # clip the gradient
     if grad_clip != 0.0:
+        #unscale come before clip grade norm becuase since we used gradescalar where we multiply
+        #loss by S factor and if we clip it now with divide it by S then it clip to larger values to 1 which is wrong we need original values
+        #While gradients are still × S, their norm looks S times too big, so clipping would shrink them far too much. Unscale first so clipping sees the true sizes.
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
     # step the optimizer and scaler if training in fp16
+    #it check the gradient for inf or NaN if it finds one it skips that batch weight update
+    #otherwise it runs AdamW and update weights
     scaler.step(optimizer)
+    #it adjusts S. If an inf was found, S is halved. and if there are many clean steps in a row(2000 by default) it doubled S
     scaler.update()
     # flush the gradients as soon as we can, no need for this memory anymore
     optimizer.zero_grad(set_to_none=True)
@@ -330,7 +345,8 @@ while True:
 
     # termination conditions
     if iter_num > max_iters:
-        break
+      print(f"peak memory: {torch.cuda.max_memory_allocated() / 1024**2:.1f} MB")  # [MEM]
+      break
 
 if ddp:
     destroy_process_group()
