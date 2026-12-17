@@ -10,3 +10,4 @@ __pycache__/
 input.txt
 env/
 venv/trace.json
+trace.json
