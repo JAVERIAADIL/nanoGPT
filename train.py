@@ -258,7 +258,8 @@ t0 = time.time()
 local_iter_num = 0 # number of iterations in the lifetime of this process
 raw_model = model.module if ddp else model # unwrap DDP container if needed
 running_mfu = -1.0
-torch.cuda.reset_peak_memory_stats()
+if device_type == 'cuda':
+    torch.cuda.reset_peak_memory_stats()  # [MEM]
 while True:
 
     # determine and set the learning rate for this iteration
@@ -345,8 +346,9 @@ while True:
 
     # termination conditions
     if iter_num > max_iters:
-      print(f"peak memory: {torch.cuda.max_memory_allocated() / 1024**2:.1f} MB")  # [MEM]
-      break
+        if device_type == 'cuda':
+            print(f"peak memory: {torch.cuda.max_memory_allocated() / 1024**2:.1f} MB")  # [MEM]
+        break
 
 if ddp:
     destroy_process_group()
