@@ -1,117 +1,80 @@
-"""
-A much shorter version of train.py for benchmarking
-"""
-import os
-from contextlib import nullcontext
-import numpy as np
-import time
+#because parse_args() usually fails inside a notebook cell, because it picks up Jupyter's own arguments
+import argparse
 import torch
+import time
+import csv
+import os
+torch.manual_seed(123)
+
+parser = argparse.ArgumentParser(description = "NanoGPT")
+parser.add_argument("--block_size", type = int, default = 128)
+parser.add_argument("--batch_size", type = int, default = 8)
+parser.add_argument("--dtype", type = str, choices = ["float32", "float16", "bfloat16"], default = "float16")
+parser.add_argument("--attn_impl", type = str, choices = ["manual", "sdpa"], default = "sdpa")
+parser.add_argument("--steps", type = int, default = 50)
+
+arg = parser.parse_args()
+
 from model import GPTConfig, GPT
+model = GPT(GPTConfig( # GPTConfig isn't the model. It only holds the settings, like an order form. GPT builds the actual model from it
+                      #GPT(GPTConfig
+    n_layer = 6,
+    n_head = 6,
+    n_embd = 384,
+    vocab_size = 65,
+    dropout = 0.2,
+    bias = False,
+    block_size = arg.block_size,
+    attn_impl = arg.attn_impl
+))
+model.to("cuda")
 
-# -----------------------------------------------------------------------------
-batch_size = 12
-block_size = 1024
-bias = False
-real_data = True
-seed = 1337
-device = 'cuda' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1', etc.
-dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float16' # 'float32' or 'bfloat16' or 'float16'
-compile = True # use PyTorch 2.0 to compile the model to be faster
-profile = False # use pytorch profiler, or just simple benchmarking?
-exec(open('configurator.py').read()) # overrides from command line or config file
-# -----------------------------------------------------------------------------
+x = torch.randint(0, 65,(arg.batch_size, arg.block_size)). to("cuda")
+y = torch.randint(0, 65,(arg.batch_size, arg.block_size)). to("cuda")
 
-torch.manual_seed(seed)
-torch.cuda.manual_seed(seed)
-torch.backends.cuda.matmul.allow_tf32 = True # allow tf32 on matmul
-torch.backends.cudnn.allow_tf32 = True # allow tf32 on cudnn
-device_type = 'cuda' if 'cuda' in device else 'cpu' # for later use in torch.autocast
-ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype]
-ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
+ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[arg.dtype] #[]this check argument from dictionary and gets its value
+scaler = torch.amp.GradScaler('cuda', enabled=(arg.dtype == 'float16'))
+optimizer = model.configure_optimizers(1e-1, 6e-4, (0.9, 0.95), "cuda")
+ctx = torch.amp.autocast(device_type="cuda", dtype=ptdtype)
+def train_setup():
+  with ctx:
+    logits , loss = model(x,y)
+  # print(loss.item()) makes Python wait for the GPU on every step which changes what we measure
+  # print(logits.dtype)
+  scaler.scale(loss).backward()
+  scaler.unscale_(optimizer)
 
-# data loading init
-if real_data:
-    dataset = 'openwebtext'
-    data_dir = os.path.join('data', dataset)
-    train_data = np.memmap(os.path.join(data_dir, 'train.bin'), dtype=np.uint16, mode='r')
-    def get_batch(split):
-        data = train_data # note ignore split in benchmarking script
-        ix = torch.randint(len(data) - block_size, (batch_size,))
-        x = torch.stack([torch.from_numpy((data[i:i+block_size]).astype(np.int64)) for i in ix])
-        y = torch.stack([torch.from_numpy((data[i+1:i+1+block_size]).astype(np.int64)) for i in ix])
-        x, y = x.pin_memory().to(device, non_blocking=True), y.pin_memory().to(device, non_blocking=True)
-        return x, y
+  scaler.step(optimizer)
+  scaler.update()
+  optimizer.zero_grad(set_to_none=True)
+for _ in range(10):
+  train_setup()
+# print(loss.item())
+# print(logits.dtype)
+torch.cuda.reset_peak_memory_stats()
+torch.cuda.synchronize()
+start = time.perf_counter()
+for _ in range(50):
+  train_setup()
+torch.cuda.synchronize()
+end = time.perf_counter()
+elapsed = end - start
+peak_memory = round(torch.cuda.max_memory_allocated()/1024** 2, 1)
+print(f"peak memory: {peak_memory:.1f} MB")
+print(f"Elapsed time: {elapsed:.6f} seconds")
+ms_time_per_step = round(elapsed * 1000 / 50, 1)
+s_time_per_step = elapsed / 50
+print(f"ms time per step: {ms_time_per_step:.6f} ms")
+token_per_sec = round((arg.batch_size * arg.block_size)/(s_time_per_step), 1)
+print(f"token/sec: {token_per_sec :.6f} token/sec")
+header = ["gpu", "attn_impl", "dtype", "batch_size", "block_size", "ms_per_step", "tokens_per_sec", "peak_mem_mb", "steps"]
+data = [[torch.cuda.get_device_name(), arg.attn_impl, arg.dtype, arg.batch_size, arg.block_size, ms_time_per_step, token_per_sec, peak_memory, arg.steps]]
+if os.path.exists("results/bench.csv"):
+    already_written = True
 else:
-    # alternatively, if fixed data is desired to not care about data loading
-    x = torch.randint(50304, (batch_size, block_size), device=device)
-    y = torch.randint(50304, (batch_size, block_size), device=device)
-    get_batch = lambda split: (x, y)
-
-# model init
-gptconf = GPTConfig(
-    block_size = block_size, # how far back does the model look? i.e. context size
-    n_layer = 12, n_head = 12, n_embd = 768, # size of the model
-    dropout = 0, # for determinism
-    bias = bias,
-)
-model = GPT(gptconf)
-model.to(device)
-
-optimizer = model.configure_optimizers(weight_decay=1e-2, learning_rate=1e-4, betas=(0.9, 0.95), device_type=device_type)
-
-if compile:
-    print("Compiling model...")
-    model = torch.compile(model) # pytorch 2.0
-
-if profile:
-    # useful docs on pytorch profiler:
-    # - tutorial https://pytorch.org/tutorials/intermediate/tensorboard_profiler_tutorial.html
-    # - api https://pytorch.org/docs/stable/profiler.html#torch.profiler.profile
-    wait, warmup, active = 5, 5, 5
-    num_steps = wait + warmup + active
-    with torch.profiler.profile(
-        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA],
-        schedule=torch.profiler.schedule(wait=wait, warmup=warmup, active=active, repeat=1),
-        on_trace_ready=torch.profiler.tensorboard_trace_handler('./bench_log'),
-        record_shapes=False,
-        profile_memory=False,
-        with_stack=False, # incurs an additional overhead, disable if not needed
-        with_flops=True,
-        with_modules=False, # only for torchscript models atm
-    ) as prof:
-
-        X, Y = get_batch('train')
-        for k in range(num_steps):
-            with ctx:
-                logits, loss = model(X, Y)
-            X, Y = get_batch('train')
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-            lossf = loss.item()
-            print(f"{k}/{num_steps} loss: {lossf:.4f}")
-
-            prof.step() # notify the profiler at end of each step
-
-else:
-
-    # simple benchmarking
-    torch.cuda.synchronize()
-    for stage, num_steps in enumerate([10, 20]): # burnin, then benchmark
-        t0 = time.time()
-        X, Y = get_batch('train')
-        for k in range(num_steps):
-            with ctx:
-                logits, loss = model(X, Y)
-            X, Y = get_batch('train')
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-            lossf = loss.item()
-            print(f"{k}/{num_steps} loss: {lossf:.4f}")
-        torch.cuda.synchronize()
-        t1 = time.time()
-        dt = t1-t0
-        mfu = model.estimate_mfu(batch_size * 1 * num_steps, dt)
-        if stage == 1:
-            print(f"time per iteration: {dt/num_steps*1000:.4f}ms, MFU: {mfu*100:.2f}%")
+    already_written = False
+with open("results/bench.csv", mode="a", newline="", encoding="utf-8") as file:
+  writer = csv.writer(file)
+  if not (already_written):
+    writer.writerow(header)
+  writer.writerows(data) 

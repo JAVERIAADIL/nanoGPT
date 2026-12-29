@@ -1,0 +1,13 @@
+gpu,attn_impl,dtype,batch_size,block_size,ms_per_step,tokens_per_sec,peak_mem_mb,steps
+Tesla T4,sdpa,float16,8,256,18.6,109826.7,350.3,50
+Tesla T4,sdpa,float16,8,512,28.8,142456.0,540.3,50
+Tesla T4,sdpa,float16,8,1024,63.5,128944.9,913.7,50
+Tesla T4,manual,float16,8,256,22.1,92510.3,483.3,50
+Tesla T4,manual,float16,8,512,56.5,72516.5,1079.3,50
+Tesla T4,manual,float16,8,1024,170.6,48029.4,3175.5,50
+Tesla T4,sdpa,float32,8,256,48.8,41987.3,459.6,50
+Tesla T4,sdpa,float32,8,512,102.6,39916.7,780.4,50
+Tesla T4,sdpa,float32,8,1024,244.0,33567.4,1412.6,50
+Tesla T4,manual,float32,8,256,61.0,33547.5,624.1,50
+Tesla T4,manual,float32,8,512,142.5,28734.3,1434.7,50
+Tesla T4,manual,float32,8,1024,401.9,20384.6,4175.4,50
